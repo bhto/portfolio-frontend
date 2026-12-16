@@ -20,6 +20,7 @@ import {
     Send
 } from 'lucide';
 import { createId } from "@paralleldrive/cuid2";
+import { trackEvent, trackPageView } from './analytics';
 
 class PortfolioController {
     private lenis: Lenis | null = null;
@@ -31,11 +32,13 @@ class PortfolioController {
         this.initTheme();
         this.setCurrentYear();
         this.initContactModal();
+        this.initAnalytics();
     }
 
     private visitor() {
         const VISITOR_KEY = import.meta.env.VITE_VISITOR_KEY
         const VISITOR_URL = import.meta.env.VITE_VISITOR_URL
+        if (!VISITOR_KEY || !VISITOR_URL) return
         let visitorId = localStorage.getItem(VISITOR_KEY)
 
         if (!visitorId) {
@@ -47,6 +50,31 @@ class PortfolioController {
         fetch(VISITOR_URL + visitorId)
         .then(() => null)
         .catch(() => null)
+    }
+
+    private initAnalytics() {
+        trackPageView();
+
+        const calendly = import.meta.env.VITE_CALENDLY_URL as string | undefined;
+        const wa = import.meta.env.VITE_WHATSAPP_URL as string | undefined;
+        const book = document.getElementById('book-call-link') as HTMLAnchorElement | null;
+        const waLink = document.getElementById('whatsapp-link') as HTMLAnchorElement | null;
+        if (book && calendly) book.href = calendly;
+        if (waLink && wa) waLink.href = wa;
+
+        const connectBtn = document.getElementById('connect-btn');
+        connectBtn?.addEventListener('click', () => {
+            trackEvent({ name: 'cta_contact_click', props: { source: 'hero_connect' } });
+        });
+
+        document.querySelectorAll<HTMLAnchorElement>('a[data-track]').forEach((el) => {
+            el.addEventListener('click', () => {
+                trackEvent({
+                    name: el.dataset.track || 'cta_click',
+                    props: { source: el.dataset.trackSource || 'unknown', target: el.href }
+                });
+            });
+        });
     }
 
     private initIcons() {
@@ -146,14 +174,27 @@ class PortfolioController {
 
         if (!connectBtn || !modal || !form) return;
 
+        const publicKey = import.meta.env.VITE_EMAIL_PUBLIC_KEY as string | undefined;
+        const serviceId = import.meta.env.VITE_EMAIL_SERVICE_ID as string | undefined;
+        const templateId = import.meta.env.VITE_EMAIL_TEMPLATE_ID as string | undefined;
+        const rollBackAddress = import.meta.env.VITE_ROLLBACK_ADDRESS as string | undefined;
+        const contactEmail = (import.meta.env.VITE_CONTACT_EMAIL as string | undefined) || 'hello@example.com';
+        const fallbackLink = document.getElementById('contact-fallback-mail') as HTMLAnchorElement | null;
+        if (fallbackLink) {
+            fallbackLink.href = `mailto:${contactEmail}`;
+            fallbackLink.textContent = contactEmail;
+        }
+
         // Initialize EmailJS with client-side rate limiting/throttle configurations
-        emailjs.init({
-            publicKey: import.meta.env.VITE_EMAIL_PUBLIC_KEY,
-            limitRate: {
-                id: 'contact-form',
-                throttle: 10000 // 10s throttle
-            }
-        });
+        if (publicKey) {
+            emailjs.init({
+                publicKey,
+                limitRate: {
+                    id: 'contact-form',
+                    throttle: 10000 // 10s throttle
+                }
+            });
+        }
 
         let lastSubmitTime = 0;
         const THROTTLE_DELAY = 10000; // 10s throttle between emails
@@ -200,13 +241,30 @@ class PortfolioController {
             const emailInput = document.getElementById('form-email') as HTMLInputElement;
             const subjectInput = document.getElementById('form-subject') as HTMLInputElement;
             const messageInput = document.getElementById('form-message') as HTMLTextAreaElement;
+            const honeypotInput = document.getElementById('form-website') as HTMLInputElement | null;
 
             const name = nameInput.value.trim();
             const email = emailInput.value.trim();
             const subject = subjectInput.value.trim();
             const message = messageInput.value.trim();
+            const honeypot = (honeypotInput?.value || '').trim();
+
+            if (honeypot) {
+                form.reset();
+                closeModal();
+                return;
+            }
 
             if (!name || !email || !message) return;
+
+            if (!publicKey || !serviceId || !templateId) {
+                trackEvent({ name: 'contact_form_error', props: { reason: 'missing_emailjs_config' } });
+                if (errorZone) {
+                    errorZone.textContent = `Le formulaire n'est pas configuré. Écrivez-moi directement à ${contactEmail}.`;
+                    errorZone.classList.remove('hidden');
+                }
+                return;
+            }
 
             // Form inputs to disable
             const formElements = form.querySelectorAll('input, textarea, button') as NodeListOf<HTMLInputElement | HTMLTextAreaElement | HTMLButtonElement>;
@@ -219,14 +277,11 @@ class PortfolioController {
             if (errorZone) errorZone.classList.add('hidden');
             if (stateDefault) stateDefault.classList.add('hidden');
             if (stateLoading) stateLoading.classList.remove('hidden');
+            trackEvent({ name: 'contact_form_submit', props: { source: 'contact_modal' } });
 
             try {
                 // Concatenate subject and message
                 const concatenatedMessage = `Sujet : ${subject || "Sans sujet"}\n\nMessage :\n${message}`;
-
-                const serviceId = import.meta.env.VITE_EMAIL_SERVICE_ID;
-                const templateId = import.meta.env.VITE_EMAIL_TEMPLATE_ID;
-                const rollBackAddress = import.meta.env.VITE_ROLLBACK_ADDRESS;
 
                 // Send email using EmailJS send mode
                 const sendMail = emailjs.send(serviceId, templateId, {
@@ -235,18 +290,17 @@ class PortfolioController {
                     message: concatenatedMessage
                 });
 
-                // Reply to sender
-                fetch(rollBackAddress, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({ name, email })
-                })
-                .then(() => null)
-                .catch(() => null);
+                // Reply to sender (optional)
+                if (rollBackAddress) {
+                    fetch(rollBackAddress, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ name, email })
+                    }).then(() => null).catch(() => null);
+                }
 
                 await sendMail;
+                trackEvent({ name: 'contact_form_success', props: { source: 'contact_modal' } });
                 
                 // Update throttle timestamp on success
                 lastSubmitTime = Date.now();
@@ -269,9 +323,10 @@ class PortfolioController {
                 }, 2000);
 
             } catch (error: any) {
+                trackEvent({ name: 'contact_form_error', props: { reason: 'emailjs_send_failed' } });
                 // Show error message
                 if (errorZone) {
-                    errorZone.textContent = error.message || 'Une erreur est survenue. Veuillez réessayer.';
+                    errorZone.textContent = `Un problème est survenu lors de l'envoi. Réessayez ou écrivez-moi directement à ${contactEmail}.`;
                     errorZone.classList.remove('hidden');
                 }
 
